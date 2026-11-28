@@ -123,6 +123,166 @@ func TestBasic(t *testing.T) {
 	testRaw(t, setString, `{"a":"C:\\Windows\\System32"}`, ``, `a`, `C:\Windows\System32`)
 }
 
+func TestSetBytesOptionsDoesNotModifyInput(t *testing.T) {
+	opts := &Options{Optimistic: true, ReplaceInPlace: true}
+	tests := []struct {
+		name  string
+		json  string
+		path  string
+		value interface{}
+		want  string
+	}{
+		{
+			name:  "shorter value",
+			json:  `{"name":"longvalue","keep":true}`,
+			path:  "name",
+			value: "x",
+			want:  `{"name":"x","keep":true}`,
+		},
+		{
+			name:  "longer value",
+			json:  `{"name":"x","keep":true}`,
+			path:  "name",
+			value: "a much longer value",
+			want:  `{"name":"a much longer value","keep":true}`,
+		},
+		{
+			name:  "shorter escaped value",
+			json:  `{"name":"longvalue"}`,
+			path:  "name",
+			value: `x"`,
+			want:  `{"name":"x\""}`,
+		},
+		{
+			name:  "shorter unicode value",
+			json:  `{"name":"149.000₫"}`,
+			path:  "name",
+			value: "255.000₫",
+			want:  `{"name":"255.000₫"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := []byte(tt.json)
+			original := append([]byte(nil), input...)
+			got, err := SetBytesOptions(input, tt.path, tt.value, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Fatalf("expected %q, got %q", tt.want, got)
+			}
+			if string(input) != string(original) {
+				t.Fatalf("input modified: expected %q, got %q", original, input)
+			}
+			if len(got) > 0 && len(input) > 0 && &got[0] == &input[0] {
+				t.Fatal("returned slice aliases input")
+			}
+		})
+	}
+
+	input := []byte(`{"name":"longvalue"}`)
+	original := append([]byte(nil), input...)
+	got, err := SetRawBytesOptions(input, "name", []byte(`"x"`), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != `{"name":"x"}` {
+		t.Fatalf("expected %q, got %q", `{"name":"x"}`, got)
+	}
+	if string(input) != string(original) {
+		t.Fatalf("input modified: expected %q, got %q", original, input)
+	}
+	if len(got) > 0 && len(input) > 0 && &got[0] == &input[0] {
+		t.Fatal("returned slice aliases input")
+	}
+
+	input = []byte(`{"name":"value","keep":true}`)
+	original = append([]byte(nil), input...)
+	got, err = DeleteBytesOptions(input, "name", opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != `{"keep":true}` {
+		t.Fatalf("expected %q, got %q", `{"keep":true}`, got)
+	}
+	if string(input) != string(original) {
+		t.Fatalf("input modified: expected %q, got %q", original, input)
+	}
+}
+
+func TestSetBytesOptionsInPlaceReportsModification(t *testing.T) {
+	opts := &Options{Optimistic: true, ReplaceInPlace: true}
+	t.Run("fits", func(t *testing.T) {
+		input := []byte(`{"name":"longvalue"}`)
+		got, inPlace, err := SetBytesOptionsInPlace(input, "name", "x", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !inPlace {
+			t.Fatal("expected in-place modification")
+		}
+		if string(got) != `{"name":"x"}` {
+			t.Fatalf("expected %q, got %q", `{"name":"x"}`, got)
+		}
+		if len(got) == 0 || len(input) == 0 || &got[0] != &input[0] {
+			t.Fatal("expected returned slice to alias input")
+		}
+	})
+	t.Run("grows", func(t *testing.T) {
+		input := []byte(`{"name":"x"}`)
+		original := append([]byte(nil), input...)
+		got, inPlace, err := SetBytesOptionsInPlace(
+			input, "name", "a much longer value", opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inPlace {
+			t.Fatal("did not expect in-place modification")
+		}
+		if string(got) != `{"name":"a much longer value"}` {
+			t.Fatalf("unexpected result: %q", got)
+		}
+		if string(input) != string(original) {
+			t.Fatalf("input modified: expected %q, got %q", original, input)
+		}
+	})
+	t.Run("escapes", func(t *testing.T) {
+		input := []byte(`{"name":"longvalue"}`)
+		original := append([]byte(nil), input...)
+		got, inPlace, err := SetBytesOptionsInPlace(input, "name", `x"`, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if inPlace {
+			t.Fatal("did not expect in-place modification")
+		}
+		if string(got) != `{"name":"x\""}` {
+			t.Fatalf("unexpected result: %q", got)
+		}
+		if string(input) != string(original) {
+			t.Fatalf("input modified: expected %q, got %q", original, input)
+		}
+	})
+	t.Run("raw fits", func(t *testing.T) {
+		input := []byte(`{"name":"longvalue"}`)
+		got, inPlace, err := SetRawBytesOptionsInPlace(
+			input, "name", []byte(`"x"`), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !inPlace {
+			t.Fatal("expected in-place modification")
+		}
+		if string(got) != `{"name":"x"}` {
+			t.Fatalf("expected %q, got %q", `{"name":"x"}`, got)
+		}
+		if len(got) == 0 || len(input) == 0 || &got[0] != &input[0] {
+			t.Fatal("expected returned slice to alias input")
+		}
+	})
+}
+
 func TestDelete(t *testing.T) {
 	testRaw(t, setDelete, `[456]`, `[123,456]`, `0`, nil)
 	testRaw(t, setDelete, `[123,789]`, `[123,456,789]`, `1`, nil)

@@ -28,12 +28,10 @@ type Options struct {
 	// Optimistic is a hint that the value likely exists which
 	// allows for the sjson to perform a fast-track search and replace.
 	Optimistic bool
-	// ReplaceInPlace is a hint to replace the input json rather than
-	// allocate a new json byte slice. When this field is specified
-	// the input json will not longer be valid and it should not be used
-	// In the case when the destination slice doesn't have enough free
-	// bytes to replace the data in place, a new bytes slice will be
-	// created under the hood.
+	// ReplaceInPlace requests an in-place replacement for the explicit
+	// in-place functions, such as SetBytesOptionsInPlace. Those functions
+	// return whether the input was modified. SetBytesOptions and
+	// SetRawBytesOptions ignore this field and never modify the input.
 	// The Optimistic flag must be set to true and the input must be a
 	// byte slice in order to use this field.
 	ReplaceInPlace bool
@@ -555,6 +553,13 @@ type sliceHeader struct {
 
 func set(jstr, path, raw string,
 	stringify, del, optimistic, inplace bool) ([]byte, error) {
+	res, _, err := setWithResult(jstr, path, raw, stringify, del,
+		optimistic, inplace)
+	return res, err
+}
+
+func setWithResult(jstr, path, raw string,
+	stringify, del, optimistic, inplace bool) ([]byte, bool, error) {
 	if !del && optimistic && isOptimisticPath(path) {
 		res := gjson.Get(jstr, path)
 		if res.Exists() && res.Index > 0 {
@@ -562,26 +567,24 @@ func set(jstr, path, raw string,
 			if stringify {
 				sz += 2
 			}
-			if inplace && sz <= len(jstr) {
-				if !stringify || !mustMarshalString(raw) {
-					jsonh := *(*stringHeader)(unsafe.Pointer(&jstr))
-					jsonbh := sliceHeader{
-						data: jsonh.data, len: jsonh.len, cap: jsonh.len}
-					jbytes := *(*[]byte)(unsafe.Pointer(&jsonbh))
-					if stringify {
-						jbytes[res.Index] = '"'
-						copy(jbytes[res.Index+1:], []byte(raw))
-						jbytes[res.Index+1+len(raw)] = '"'
-						copy(jbytes[res.Index+1+len(raw)+1:],
-							jbytes[res.Index+len(res.Raw):])
-					} else {
-						copy(jbytes[res.Index:], []byte(raw))
-						copy(jbytes[res.Index+len(raw):],
-							jbytes[res.Index+len(res.Raw):])
-					}
-					return jbytes[:sz], nil
+			if inplace && sz <= len(jstr) &&
+				(!stringify || !mustMarshalString(raw)) {
+				jsonh := *(*stringHeader)(unsafe.Pointer(&jstr))
+				jsonbh := sliceHeader{
+					data: jsonh.data, len: jsonh.len, cap: jsonh.len}
+				jbytes := *(*[]byte)(unsafe.Pointer(&jsonbh))
+				if stringify {
+					jbytes[res.Index] = '"'
+					copy(jbytes[res.Index+1:], []byte(raw))
+					jbytes[res.Index+1+len(raw)] = '"'
+					copy(jbytes[res.Index+1+len(raw)+1:],
+						jbytes[res.Index+len(res.Raw):])
+				} else {
+					copy(jbytes[res.Index:], []byte(raw))
+					copy(jbytes[res.Index+len(raw):],
+						jbytes[res.Index+len(res.Raw):])
 				}
-				return []byte(jstr), nil
+				return jbytes[:sz], true, nil
 			}
 			buf := make([]byte, 0, sz)
 			buf = append(buf, jstr[:res.Index]...)
@@ -591,7 +594,7 @@ func set(jstr, path, raw string,
 				buf = append(buf, raw...)
 			}
 			buf = append(buf, jstr[res.Index+len(res.Raw):]...)
-			return buf, nil
+			return buf, false, nil
 		}
 	}
 	var paths []pathResult
@@ -609,15 +612,16 @@ func set(jstr, path, raw string,
 	if !simple {
 		if del {
 			return []byte(jstr),
-				&errorType{"cannot delete value from a complex path"}
+				false, &errorType{"cannot delete value from a complex path"}
 		}
-		return setComplexPath(jstr, path, raw, stringify)
+		res, err := setComplexPath(jstr, path, raw, stringify)
+		return res, false, err
 	}
 	njson, err := appendRawPaths(nil, jstr, paths, raw, stringify, del)
 	if err != nil {
-		return []byte(jstr), err
+		return []byte(jstr), false, err
 	}
-	return njson, nil
+	return njson, false, nil
 }
 
 func setComplexPath(jstr, path, raw string, stringify bool) ([]byte, error) {
@@ -695,62 +699,89 @@ func SetOptions(json, path string, value interface{},
 
 // SetBytesOptions sets a json value for the specified path with options.
 // If working with bytes, this method preferred over
-// SetOptions(string(data), path, value)
+// SetOptions(string(data), path, value).
+//
+// SetBytesOptions never modifies json, even when opts.ReplaceInPlace is true.
+// Use SetBytesOptionsInPlace to request an in-place replacement.
 func SetBytesOptions(json []byte, path string, value interface{},
 	opts *Options) ([]byte, error) {
+	res, _, err := setBytesOptions(json, path, value, opts, false)
+	return res, err
+}
+
+// SetBytesOptionsInPlace sets a json value for the specified path with options.
+// When opts.ReplaceInPlace is true, it attempts to replace the value in place.
+// The returned bool reports whether json was modified. When it is false, json
+// is still valid and may be reused.
+//
+// Callers must not use json after a call that reports true.
+func SetBytesOptionsInPlace(json []byte, path string, value interface{},
+	opts *Options) ([]byte, bool, error) {
+	return setBytesOptions(json, path, value, opts, true)
+}
+
+func setBytesOptions(json []byte, path string, value interface{},
+	opts *Options, allowInPlace bool) ([]byte, bool, error) {
 	var optimistic, inplace bool
 	if opts != nil {
 		optimistic = opts.Optimistic
-		inplace = opts.ReplaceInPlace
+		inplace = allowInPlace && opts.ReplaceInPlace
 	}
 	jstr := *(*string)(unsafe.Pointer(&json))
 	var res []byte
+	var wasInPlace bool
 	var err error
 tryf64:
 	switch v := value.(type) {
 	default:
 		b, merr := jsongo.Marshal(value)
 		if merr != nil {
-			return nil, merr
+			return nil, false, merr
 		}
 		raw := *(*string)(unsafe.Pointer(&b))
-		res, err = set(jstr, path, raw, false, false, optimistic, inplace)
+		res, wasInPlace, err = setWithResult(jstr, path, raw, false, false,
+			optimistic, inplace)
 	case dtype:
-		res, err = set(jstr, path, "", false, true, optimistic, inplace)
+		res, wasInPlace, err = setWithResult(jstr, path, "", false, true,
+			optimistic, inplace)
 	case string:
-		res, err = set(jstr, path, v, true, false, optimistic, inplace)
+		res, wasInPlace, err = setWithResult(jstr, path, v, true, false,
+			optimistic, inplace)
 	case []byte:
 		raw := *(*string)(unsafe.Pointer(&v))
-		res, err = set(jstr, path, raw, true, false, optimistic, inplace)
+		res, wasInPlace, err = setWithResult(jstr, path, raw, true, false,
+			optimistic, inplace)
 	case bool:
 		if v {
-			res, err = set(jstr, path, "true", false, false, optimistic, inplace)
+			res, wasInPlace, err = setWithResult(jstr, path, "true", false, false,
+				optimistic, inplace)
 		} else {
-			res, err = set(jstr, path, "false", false, false, optimistic, inplace)
+			res, wasInPlace, err = setWithResult(jstr, path, "false", false, false,
+				optimistic, inplace)
 		}
 	case int8:
-		res, err = set(jstr, path, strconv.FormatInt(int64(v), 10),
+		res, wasInPlace, err = setWithResult(jstr, path, strconv.FormatInt(int64(v), 10),
 			false, false, optimistic, inplace)
 	case int16:
-		res, err = set(jstr, path, strconv.FormatInt(int64(v), 10),
+		res, wasInPlace, err = setWithResult(jstr, path, strconv.FormatInt(int64(v), 10),
 			false, false, optimistic, inplace)
 	case int32:
-		res, err = set(jstr, path, strconv.FormatInt(int64(v), 10),
+		res, wasInPlace, err = setWithResult(jstr, path, strconv.FormatInt(int64(v), 10),
 			false, false, optimistic, inplace)
 	case int64:
-		res, err = set(jstr, path, strconv.FormatInt(int64(v), 10),
+		res, wasInPlace, err = setWithResult(jstr, path, strconv.FormatInt(int64(v), 10),
 			false, false, optimistic, inplace)
 	case uint8:
-		res, err = set(jstr, path, strconv.FormatUint(uint64(v), 10),
+		res, wasInPlace, err = setWithResult(jstr, path, strconv.FormatUint(uint64(v), 10),
 			false, false, optimistic, inplace)
 	case uint16:
-		res, err = set(jstr, path, strconv.FormatUint(uint64(v), 10),
+		res, wasInPlace, err = setWithResult(jstr, path, strconv.FormatUint(uint64(v), 10),
 			false, false, optimistic, inplace)
 	case uint32:
-		res, err = set(jstr, path, strconv.FormatUint(uint64(v), 10),
+		res, wasInPlace, err = setWithResult(jstr, path, strconv.FormatUint(uint64(v), 10),
 			false, false, optimistic, inplace)
 	case uint64:
-		res, err = set(jstr, path, strconv.FormatUint(uint64(v), 10),
+		res, wasInPlace, err = setWithResult(jstr, path, strconv.FormatUint(uint64(v), 10),
 			false, false, optimistic, inplace)
 	case float32:
 		value = float64(v)
@@ -760,35 +791,58 @@ tryf64:
 		if s[0] == 'N' || s[0] == 'I' || (s[0] == '-' && s[1] == 'I') ||
 			(s[0] == '+' && s[1] == 'I') {
 			s = strconv.Quote(s)
-			res, err = set(jstr, path, s, false, false, optimistic, inplace)
+			res, wasInPlace, err = setWithResult(jstr, path, s, false, false,
+				optimistic, inplace)
 			if err == nil {
 				_, err = jsongo.Marshal(v)
 			}
 		} else {
-			res, err = set(jstr, path, s, false, false, optimistic, inplace)
+			res, wasInPlace, err = setWithResult(jstr, path, s, false, false,
+				optimistic, inplace)
 		}
 	}
 	if err == errNoChange {
-		return json, nil
+		return json, false, nil
 	}
-	return res, err
+	return res, wasInPlace, err
 }
 
 // SetRawBytesOptions sets a raw json value for the specified path with options.
 // If working with bytes, this method preferred over
-// SetRawOptions(string(data), path, value, opts)
+// SetRawOptions(string(data), path, value, opts).
+//
+// SetRawBytesOptions never modifies json, even when opts.ReplaceInPlace is true.
+// Use SetRawBytesOptionsInPlace to request an in-place replacement.
 func SetRawBytesOptions(json []byte, path string, value []byte,
 	opts *Options) ([]byte, error) {
+	res, _, err := setRawBytesOptions(json, path, value, opts, false)
+	return res, err
+}
+
+// SetRawBytesOptionsInPlace sets a raw json value for the specified path with
+// options. When opts.ReplaceInPlace is true, it attempts to replace the value
+// in place. The returned bool reports whether json was modified. When it is
+// false, json is still valid and may be reused.
+//
+// Callers must not use json after a call that reports true.
+func SetRawBytesOptionsInPlace(json []byte, path string, value []byte,
+	opts *Options) ([]byte, bool, error) {
+	return setRawBytesOptions(json, path, value, opts, true)
+}
+
+func setRawBytesOptions(json []byte, path string, value []byte,
+	opts *Options, allowInPlace bool) ([]byte, bool, error) {
 	jstr := *(*string)(unsafe.Pointer(&json))
 	vstr := *(*string)(unsafe.Pointer(&value))
 	var optimistic, inplace bool
 	if opts != nil {
 		optimistic = opts.Optimistic
-		inplace = opts.ReplaceInPlace
+		inplace = allowInPlace && opts.ReplaceInPlace
 	}
-	res, err := set(jstr, path, vstr, false, false, optimistic, inplace)
+	res, wasInPlace, err := setWithResult(jstr, path, vstr, false, false,
+		optimistic, inplace)
 	if err == errNoChange {
-		return json, nil
+		return json, false, nil
 	}
-	return res, err
+	return res, wasInPlace, err
 }
